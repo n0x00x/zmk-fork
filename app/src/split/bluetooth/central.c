@@ -51,9 +51,13 @@ struct peripheral_slot {
     struct bt_gatt_subscribe_params subscribe_params;
     struct bt_gatt_subscribe_params sensor_subscribe_params;
     struct bt_gatt_discover_params sub_discover_params;
+    // Each subscription needs its own CCC discovery params. Zephyr refuses a
+    // subscribe with -EBUSY while another CCC discovery uses the same struct.
+    struct bt_gatt_discover_params sensor_sub_discover_params;
     uint16_t run_behavior_handle;
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
     struct bt_gatt_subscribe_params batt_lvl_subscribe_params;
+    struct bt_gatt_discover_params batt_lvl_sub_discover_params;
     struct bt_gatt_read_params batt_lvl_read_params;
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
@@ -213,7 +217,15 @@ int release_peripheral_slot(int index) {
     }
 
     // Clean up previously discovered handles;
+    // Clear the CCC handles too, so a reflashed peripheral gets a fresh CCC discovery.
     slot->subscribe_params.value_handle = 0;
+    slot->subscribe_params.ccc_handle = 0;
+    slot->sensor_subscribe_params.value_handle = 0;
+    slot->sensor_subscribe_params.ccc_handle = 0;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+    slot->batt_lvl_subscribe_params.value_handle = 0;
+    slot->batt_lvl_subscribe_params.ccc_handle = 0;
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
     slot->run_behavior_handle = 0;
     slot->selected_physical_layout_handle = 0;
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
@@ -359,6 +371,11 @@ static uint8_t split_central_notify_func(struct bt_conn *conn,
     if (!data) {
         LOG_DBG("[UNSUBSCRIBED]");
         params->value_handle = 0U;
+        // Zephyr reports a failed CCC discovery or CCC write this way. ZMK never
+        // unsubscribes, so on a live link the peripheral would now send no keys.
+        // Disconnect so the reconnect subscribes again. On a link that is already
+        // going down this returns -ENOTCONN and does nothing.
+        bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
         return BT_GATT_ITER_STOP;
     }
 
@@ -540,6 +557,15 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
                                                  struct bt_gatt_discover_params *params) {
     if (!attr) {
         LOG_DBG("Discover complete");
+        // Zephyr also ends the walk this way when a discover request fails.
+        // A walk that ends without the position state characteristic leaves
+        // the peripheral connected but sending no keys, so reconnect instead.
+        struct peripheral_slot *done_slot = peripheral_slot_for_conn(conn);
+        if (done_slot != NULL && params->type == BT_GATT_DISCOVER_CHARACTERISTIC &&
+            !done_slot->subscribe_params.value_handle) {
+            LOG_ERR("Position state characteristic not found, disconnecting");
+            bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+        }
         return BT_GATT_ITER_STOP;
     }
 
@@ -567,7 +593,14 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
             slot->subscribe_params.value_handle = bt_gatt_attr_value_handle(attr);
             slot->subscribe_params.notify = split_central_notify_func;
             slot->subscribe_params.value = BT_GATT_CCC_NOTIFY;
-            split_central_subscribe(conn, &slot->subscribe_params);
+            int err = split_central_subscribe(conn, &slot->subscribe_params);
+            if (err < 0 && err != -EALREADY) {
+                // Without this subscription the peripheral is connected but sends
+                // no keys. Disconnect so the reconnect runs discovery again.
+                LOG_ERR("Position state subscribe failed, disconnecting (err %d)", err);
+                bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+                return BT_GATT_ITER_STOP;
+            }
 #if ZMK_KEYMAP_HAS_SENSORS
         } else if (bt_uuid_cmp(chrc_uuid,
                                BT_UUID_DECLARE_128(ZMK_SPLIT_BT_CHAR_SENSOR_STATE_UUID)) == 0) {
@@ -575,7 +608,7 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
             slot->discover_params.start_handle = attr->handle + 2;
             slot->discover_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
 
-            slot->sensor_subscribe_params.disc_params = &slot->sub_discover_params;
+            slot->sensor_subscribe_params.disc_params = &slot->sensor_sub_discover_params;
             slot->sensor_subscribe_params.end_handle = slot->discover_params.end_handle;
             slot->sensor_subscribe_params.value_handle = bt_gatt_attr_value_handle(attr);
             slot->sensor_subscribe_params.notify = split_central_sensor_notify_func;
@@ -624,7 +657,7 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
         } else if (!bt_uuid_cmp(((struct bt_gatt_chrc *)attr->user_data)->uuid,
                                 BT_UUID_BAS_BATTERY_LEVEL)) {
             LOG_DBG("Found battery level characteristics");
-            slot->batt_lvl_subscribe_params.disc_params = &slot->sub_discover_params;
+            slot->batt_lvl_subscribe_params.disc_params = &slot->batt_lvl_sub_discover_params;
             slot->batt_lvl_subscribe_params.end_handle = slot->discover_params.end_handle;
             slot->batt_lvl_subscribe_params.value_handle = bt_gatt_attr_value_handle(attr);
             slot->batt_lvl_subscribe_params.notify = split_central_battery_level_notify_func;
@@ -716,6 +749,10 @@ static uint8_t split_central_service_discovery_func(struct bt_conn *conn,
     if (!attr) {
         LOG_DBG("Discover complete");
         (void)memset(params, 0, sizeof(*params));
+        // The split service was not found, or the discover request failed.
+        // Reconnect rather than stay connected with no key subscription.
+        LOG_ERR("Split service not found, disconnecting");
+        bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
         return BT_GATT_ITER_STOP;
     }
 
@@ -741,6 +778,7 @@ static uint8_t split_central_service_discovery_func(struct bt_conn *conn,
     int err = bt_gatt_discover(conn, &slot->discover_params);
     if (err) {
         LOG_ERR("Failed to start discovering split service characteristics (err %d)", err);
+        bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
     }
     return BT_GATT_ITER_STOP;
 }
@@ -757,6 +795,14 @@ static void split_central_process_connection(struct bt_conn *conn) {
     }
 
     if (!slot->subscribe_params.value_handle) {
+        // Zephyr leaves func set when a CCC discovery fails to start, and then
+        // refuses every later subscribe with these params with -EBUSY.
+        memset(&slot->sub_discover_params, 0, sizeof(slot->sub_discover_params));
+        memset(&slot->sensor_sub_discover_params, 0, sizeof(slot->sensor_sub_discover_params));
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+        memset(&slot->batt_lvl_sub_discover_params, 0,
+               sizeof(slot->batt_lvl_sub_discover_params));
+#endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
         slot->discover_params.uuid = &split_service_uuid.uuid;
         slot->discover_params.func = split_central_service_discovery_func;
         slot->discover_params.start_handle = 0x0001;
@@ -766,6 +812,7 @@ static void split_central_process_connection(struct bt_conn *conn) {
         err = bt_gatt_discover(slot->conn, &slot->discover_params);
         if (err) {
             LOG_ERR("Discover failed(err %d)", err);
+            bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
             return;
         }
     }
