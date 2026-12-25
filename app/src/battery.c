@@ -22,9 +22,48 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/activity.h>
 #include <zmk/workqueue.h>
 
+#define ZMK_BATTERY_BLS (IS_ENABLED(CONFIG_BT_BAS_BLS) && IS_ENABLED(CONFIG_ZMK_USB))
+
+#if ZMK_BATTERY_BLS
+#include <zmk/usb.h>
+#include <zmk/events/usb_conn_state_changed.h>
+#endif
+
 static uint8_t last_state_of_charge = 0;
 
 uint8_t zmk_battery_state_of_charge(void) { return last_state_of_charge; }
+
+#if ZMK_BATTERY_BLS
+// Battery Level Status (0x2BED) for the host. Each Zephyr setter sends a
+// notification and an indication, so a field is set only when it changes.
+static int bls_last_wired = -1;
+static int bls_last_charge = -1;
+
+static void zmk_battery_update_bls(void) {
+    bool powered = zmk_usb_is_powered();
+    int wired = powered ? BT_BAS_BLS_WIRED_POWER_CONNECTED : BT_BAS_BLS_WIRED_POWER_NOT_CONNECTED;
+    // The nice!nano cannot read its charger, so the charge state is inferred.
+    // USB power with a level under 100 counts as charging. USB power at 100 is
+    // neither charging nor discharging. No USB power is discharging.
+    int charge;
+    if (!powered) {
+        charge = BT_BAS_BLS_CHARGE_STATE_DISCHARGING_ACTIVE;
+    } else if (last_state_of_charge < 100) {
+        charge = BT_BAS_BLS_CHARGE_STATE_CHARGING;
+    } else {
+        charge = BT_BAS_BLS_CHARGE_STATE_DISCHARGING_INACTIVE;
+    }
+
+    if (wired != bls_last_wired) {
+        bls_last_wired = wired;
+        bt_bas_bls_set_wired_external_power_source(wired);
+    }
+    if (charge != bls_last_charge) {
+        bls_last_charge = charge;
+        bt_bas_bls_set_battery_charge_state(charge);
+    }
+}
+#endif // ZMK_BATTERY_BLS
 
 #if DT_HAS_CHOSEN(zmk_battery)
 static const struct device *const battery = DEVICE_DT_GET(DT_CHOSEN(zmk_battery));
@@ -116,6 +155,10 @@ static int zmk_battery_update(const struct device *battery) {
     }
 #endif
 
+#if ZMK_BATTERY_BLS
+    zmk_battery_update_bls();
+#endif
+
     return rc;
 }
 
@@ -157,11 +200,22 @@ static int zmk_battery_init(void) {
         return -ENODEV;
     }
 
+#if ZMK_BATTERY_BLS
+    bt_bas_bls_set_battery_present(BT_BAS_BLS_BATTERY_PRESENT);
+#endif
+
     zmk_battery_start_reporting();
     return 0;
 }
 
 static int battery_event_listener(const zmk_event_t *eh) {
+
+#if ZMK_BATTERY_BLS
+    if (as_zmk_usb_conn_state_changed(eh)) {
+        zmk_battery_update_bls();
+        return 0;
+    }
+#endif
 
     if (as_zmk_activity_state_changed(eh)) {
         switch (zmk_activity_get_state()) {
@@ -182,5 +236,8 @@ static int battery_event_listener(const zmk_event_t *eh) {
 ZMK_LISTENER(battery, battery_event_listener);
 
 ZMK_SUBSCRIPTION(battery, zmk_activity_state_changed);
+#if ZMK_BATTERY_BLS
+ZMK_SUBSCRIPTION(battery, zmk_usb_conn_state_changed);
+#endif
 
 SYS_INIT(zmk_battery_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
