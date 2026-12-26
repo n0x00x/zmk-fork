@@ -54,6 +54,10 @@ static void zmk_battery_update_bls(void) {
         charge = BT_BAS_BLS_CHARGE_STATE_DISCHARGING_INACTIVE;
     }
 
+    // The first run sets the battery present bit, which Zephyr starts at 0.
+    if (bls_last_wired < 0) {
+        bt_bas_bls_set_battery_present(BT_BAS_BLS_BATTERY_PRESENT);
+    }
     if (wired != bls_last_wired) {
         bls_last_wired = wired;
         bt_bas_bls_set_wired_external_power_source(wired);
